@@ -1,0 +1,209 @@
+#!/bin/sh
+# hunter — command launcher.
+# Commands: version | uninstall | help
+# Installed location is resolved relative to this script (so it works via symlink).
+set -eu
+
+NAME="hunter"
+HUNTER_HOME="${HUNTER_HOME:-$HOME/.local/share/the-hunter}"
+BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
+VERSION="0.1.0"
+PORT="${PORT:-8082}"
+
+usage() {
+  cat <<EOF
+$NAME — the-hunter v$VERSION
+
+usage: $NAME <command> [options]
+
+commands:
+  login          prompt for Indodax TAPI v2 key/secret, check + save session
+  logout         clear the saved session (webapp will ask to log in again)
+  status         show current login state
+  webapp [cmd]   webapp status|start|stop|restart (default: status)
+  uninstall      stop the webapp + remove the installation (prompts)
+  help           show this help
+EOF
+}
+
+_authpy() {
+  # run auth.py from the install dir (or repo dir when developing)
+  for _p in "$HUNTER_HOME/auth.py" "$(dirname "$0")/../auth.py"; do
+    [ -f "$_p" ] && { python3 "$_p" "$@"; return $?; }
+  done
+  printf 'hunter: auth.py missing from %s\n' "$HUNTER_HOME" >&2
+  printf 'hunter: install is incomplete — reinstall from a current tarball\n' >&2
+  return 127
+}
+
+# hidden read: works in dash/bash on Linux. Falls back to plain read if no tty.
+_read_secret() {
+  # $1 = prompt; sets REPLY
+  printf '%s' "$1"
+  if [ -t 0 ]; then
+    stty -echo 2>/dev/null
+    IFS= read -r REPLY || true
+    stty echo 2>/dev/null
+    printf '\n'
+  else
+    IFS= read -r REPLY || true
+  fi
+}
+
+do_login() {
+  printf 'Indodax TAPI v2 credentials\n'
+  printf '  (get a TAPI v2 key at https://indodax.com/trade_api)\n'
+  printf '\n'
+  _read_secret 'API key : '
+  _key="$REPLY"
+  _read_secret 'Secret  : '
+  _secret="$REPLY"
+  if [ -z "$_key" ] || [ -z "$_secret" ]; then
+    printf 'hunter: missing key or secret\n' >&2
+    exit 1
+  fi
+  printf '\nchecking…\n'
+  _rc=0
+  _authpy login "$_key" "$_secret" || _rc=$?
+  if [ "$_rc" -eq 0 ]; then
+    printf '\n  ✓ logged in. The webapp will skip the login page.\n'
+  elif [ "$_rc" -eq 127 ]; then
+    printf 'hunter: installation is incomplete (missing auth.py) — reinstall from a current tarball\n' >&2
+    exit 1
+  else
+    printf 'hunter: login failed (not a valid account, or bad credentials)\n' >&2
+    exit 1
+  fi
+}
+
+do_logout() {
+  _authpy logout || true
+  printf '  ✓ logged out. Open the webapp to log in again.\n'
+}
+
+do_status() {
+  _authpy status
+}
+
+do_webapp() {
+  _webapp="$HUNTER_HOME/webapp.py"
+  _cmd="${1:-status}"
+  case "$_cmd" in
+    status)
+      if curl -s --max-time 2 "http://localhost:$PORT/healthz" >/dev/null 2>&1; then
+        printf 'webapp  running on http://localhost:%s\n' "$PORT"
+      else
+        printf 'webapp  not running on :%s\n' "$PORT"
+        return 1
+      fi ;;
+    start)
+      if [ ! -f "$_webapp" ]; then printf 'hunter: webapp.py not found in %s\n' "$HUNTER_HOME" >&2; return 1; fi
+      ( setsid python3 "$_webapp" --port "$PORT" >>"$HUNTER_HOME/webapp.log" 2>&1 < /dev/null & )
+      sleep 1.5
+      if curl -s --max-time 2 "http://localhost:$PORT/healthz" >/dev/null 2>&1; then
+        printf 'webapp  started on http://localhost:%s (log: %s/webapp.log)\n' "$PORT" "$HUNTER_HOME"
+      else
+        printf 'hunter: failed to start — see %s/webapp.log\n' "$HUNTER_HOME" >&2
+        return 1
+      fi ;;
+    stop|restart)
+      pkill -f "$_webapp" 2>/dev/null
+      if [ "$_cmd" = restart ]; then
+        sleep 1
+        # re-exec this same script (works from repo or installed)
+        "$0" webapp start
+      fi ;;
+    *)
+      printf 'usage: hunter webapp {status|start|stop|restart}\n' >&2
+      return 2 ;;
+  esac
+}
+
+do_home() {
+  _who=$(_authpy status 2>/dev/null || true)
+  if [ -n "$_who" ] && [ "$_who" != "not logged in" ]; then
+    printf '%s %s  ·  %s\n\n' "$NAME" "$VERSION" "$_who"
+    printf 'commands:\n'
+    printf '  webapp [cmd]   webapp status|start|stop|restart (default: status)\n'
+    printf '  logout         clear the saved session\n'
+    printf '  status         show login state\n'
+    printf '  uninstall      stop + remove the installation (prompts)\n'
+    printf '  help           full help\n'
+  else
+    printf '%s %s  ·  not logged in\n\n' "$NAME" "$VERSION"
+    printf 'commands:\n'
+    printf '  login          enter Indodax TAPI v2 key/secret (hidden), check + save\n'
+    printf '  webapp [cmd]   webapp status|start|stop|restart (default: status)\n'
+    printf '  status         show login state\n'
+    printf '  uninstall      stop + remove the installation (prompts)\n'
+    printf '  help           full help\n'
+  fi
+}
+
+do_version() {
+  printf 'hunter %s\n' "$VERSION"
+  printf '  home: %s\n' "$HUNTER_HOME"
+}
+
+do_uninstall() {
+  BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
+  printf 'Uninstall %s?\n' "$NAME"
+  printf '  This removes:\n'
+  printf '    - webapp service/process on :%s\n' "$PORT"
+  printf '    - symlink: %s/%s\n' "$BIN_DIR" "$NAME"
+  printf '    - dir:     %s\n' "$HUNTER_HOME"
+  printf '  (cannot be undone unless you have a backup)\n'
+  printf '\n'
+  printf 'type "yes" to continue: '
+  _ans=""
+  read -r _ans || true
+  if [ "$_ans" != "yes" ]; then
+    printf 'aborted\n'
+    exit 1
+  fi
+  printf '\n'
+
+  # stop + disable the autostart service (so it does not come back after reboot)
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop hunter-webapp.service 2>/dev/null && printf '  stopped service: hunter-webapp\n'
+    systemctl --user disable hunter-webapp.service 2>/dev/null && printf '  disabled service: hunter-webapp\n'
+    rm -f "$HOME/.config/systemd/user/hunter-webapp.service" 2>/dev/null
+    systemctl --user daemon-reload 2>/dev/null || true
+  fi
+  # kill any leftover webapp process (systemd or background fallback)
+  for _pat in "$HUNTER_HOME/webapp.py" "$HUNTER_HOME/scripts/webapp.py"; do
+    for _pid in $(pgrep -f "python3 ${_pat}" 2>/dev/null || true); do
+      kill "$_pid" 2>/dev/null && printf '  stopped webapp (pid %s)\n' "$_pid"
+    done
+  done
+
+  for _p in "$BIN_DIR/$NAME" "/usr/local/bin/$NAME"; do
+    if [ -L "$_p" ] || [ -f "$_p" ]; then
+      rm -f "$_p" && printf '  removed symlink: %s\n' "$_p"
+    fi
+  done
+
+  if [ -d "$HUNTER_HOME" ]; then
+    rm -rf "$HUNTER_HOME" && printf '  removed dir: %s\n' "$HUNTER_HOME"
+  fi
+
+  printf '\n  %sdone.%s\n' "✓" ""
+  printf '  Note: anything outside %s was not touched.\n' "$HUNTER_HOME"
+  exit 0
+}
+
+case "${1:-home}" in
+  home|--home) do_home ;;
+  version|--version|-V) do_version ;;
+  login|--login) do_login ;;
+  logout|--logout) do_logout ;;
+  status|--status) do_status ;;
+  webapp|--webapp) do_webapp "${2:-status}" ;;
+  uninstall|--uninstall) do_uninstall ;;
+  help|-h|--help) usage ;;
+  *)
+    printf 'hunter: unknown command: %s\n' "$1" >&2
+    printf 'run "%s help" for usage.\n' "$NAME" >&2
+    exit 2
+    ;;
+esac
