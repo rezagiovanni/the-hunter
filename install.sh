@@ -113,7 +113,8 @@ do_prepare() {
   TMP=$(mktemp -d 2>/dev/null || mktemp -d -t hunter)
   if [ -z "$SRC_TARBALL" ]; then
     # no local tarball: one-liner install (curl ... | sh) downloads it from GitHub
-    SRC_TARBALL="$TMP/hunter-src.tar.gz"
+    # NOTE: download lives outside $TMP so it can't confuse the inner-dir detection
+    SRC_TARBALL=$(mktemp "${TMPDIR:-/tmp}/hunter-src.XXXXXX.tar.gz" 2>/dev/null || mktemp -t hunter-src)
     _url="${HUNTER_TARBALL_URL:-https://codeload.github.com/${REPO_SLUG}/tar.gz/refs/heads/${BRANCH}}"
     note "downloading  $_url"
     curl -fsSL "$_url" -o "$SRC_TARBALL" 2>/dev/null \
@@ -128,9 +129,13 @@ do_prepare() {
   spinner_off
   ok "extracted"
 
+  # find install.sh: at $TMP root, or inside a single top-level folder (GitHub tarballs)
   INNER="$TMP"
-  CNT=$(ls -1 "$TMP" | wc -l | tr -d ' ')
-  if [ "$CNT" = "1" ] && [ -d "$TMP/$(ls -1 "$TMP" | head -1)" ]; then INNER="$TMP/$(ls -1 "$TMP" | head -1)"; fi
+  if [ ! -f "$INNER/install.sh" ]; then
+    for _d in "$TMP"/*/; do
+      [ -f "${_d}install.sh" ] && { INNER="${_d%/}"; break; }
+    done
+  fi
   [ -f "$INNER/install.sh" ] || { err "no install.sh in source"; exit 1; }
   ok "verified  install.sh present"
 }
